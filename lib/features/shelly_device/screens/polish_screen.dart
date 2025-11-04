@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:flutter_ringtone_player/flutter_ringtone_player.dart';
+import 'package:workmanager/workmanager.dart';
 import '../../../core/constants/app_constants.dart';
 import '../../../core/theme/app_theme.dart';
 
@@ -37,6 +38,11 @@ class _PolishScreenState extends State<PolishScreen> {
   Timer? _uiUpdateTimer;
   Timer? _statusMonitorTimer; // For monitoring switch status while running
   Timer? _idleMonitorTimer; // For monitoring switch status when NOT running
+  
+  // Background task IDs for cancellation
+  String? _scheduledTimerTaskId;
+  String? _scheduledPauseResumeTaskId;
+  String? _scheduledPauseStartTaskId;
   
   // Pause tracking
   DateTime? _pausedAt;
@@ -180,6 +186,9 @@ class _PolishScreenState extends State<PolishScreen> {
 
     _pausedAt = DateTime.now();
     _stopAllTimers();
+    
+    // Cancel background timer task since we're pausing manually
+    await _cancelBackgroundTasks();
 
     try {
       await _controller.setSwitch(0, false);
@@ -218,6 +227,16 @@ class _PolishScreenState extends State<PolishScreen> {
       // Recalculate and restart main timer if needed
       if (_polishState.remainingTime != null && _polishState.remainingTime!.inSeconds > 0) {
         _mainTimer = Timer(_polishState.remainingTime!, () => _stopPolishing(isComplete: true));
+        
+        // Reschedule background task for remaining time
+        final taskId = 'timer_${DateTime.now().millisecondsSinceEpoch}';
+        _scheduledTimerTaskId = taskId;
+        await Workmanager().registerOneOffTask(
+          taskId,
+          'stop_timer',
+          initialDelay: _polishState.remainingTime!,
+          inputData: <String, dynamic>{},
+        );
       }
 
       // Stop idle monitoring and restart active monitoring
@@ -240,6 +259,9 @@ class _PolishScreenState extends State<PolishScreen> {
     _stopAllTimers();
     _totalPausedTime = Duration.zero;
     _pausedAt = null;
+    
+    // Cancel background tasks
+    await _cancelBackgroundTasks();
     
     // Reset timer to show full duration when stopped
     final resetDuration = Duration(minutes: _polishState.timerMinutes);
@@ -312,6 +334,22 @@ class _PolishScreenState extends State<PolishScreen> {
 
       _mainTimer = Timer(timerDuration, () => _stopPolishing(isComplete: true));
 
+      // Schedule background task for timer completion
+      final taskId = 'timer_${now.millisecondsSinceEpoch}';
+      _scheduledTimerTaskId = taskId;
+      print('📅 Registering background task: $taskId, delay: ${timerDuration.inMinutes} minutes');
+      try {
+        await Workmanager().registerOneOffTask(
+          taskId,
+          'stop_timer',
+          initialDelay: timerDuration,
+          inputData: <String, dynamic>{}, // No input data needed
+        );
+        print('✅ Background task registration succeeded: $taskId');
+      } catch (e) {
+        print('❌ Background task registration failed: $taskId - $e');
+      }
+
       // Restart UI update timer if not already running
       if (_uiUpdateTimer?.isActive != true) {
         _startUiUpdateTimer();
@@ -342,13 +380,34 @@ class _PolishScreenState extends State<PolishScreen> {
       _polishState = _polishState.copyWith(nextPauseTime: nextPauseTime);
     });
 
+    // Foreground timer for immediate execution when app is in foreground
     _pauseTimer = Timer(pauseInterval, _executePause);
+    
+    // Schedule background task to start pause even if app is backgrounded
+    final taskId = 'pause_start_${DateTime.now().millisecondsSinceEpoch}';
+    _scheduledPauseStartTaskId = taskId;
+    Workmanager().registerOneOffTask(
+      taskId,
+      'start_pause',
+      initialDelay: pauseInterval,
+      inputData: <String, dynamic>{},
+    ).catchError((e) {
+      // If scheduling fails, continue with foreground timer only
+      print('Failed to schedule background pause task: $e');
+      _scheduledPauseStartTaskId = null;
+    });
   }
 
   Future<void> _executePause() async {
     if (!_polishState.isRunning || _polishState.isTimerPaused) return;
 
     try {
+      // Cancel background pause start task since we're handling it in foreground
+      if (_scheduledPauseStartTaskId != null) {
+        await Workmanager().cancelByUniqueName(_scheduledPauseStartTaskId!);
+        _scheduledPauseStartTaskId = null;
+      }
+      
       // Set flag to indicate we're in an auto-pause (don't monitor for manual shutdowns)
       _isInAutoPause = true;
       
@@ -358,7 +417,18 @@ class _PolishScreenState extends State<PolishScreen> {
       });
       _showSnackBar('Pausing for ${_appConfig.secondsToPause} seconds...', AppTheme.warningColor);
 
-      await Future.delayed(Duration(seconds: _appConfig.secondsToPause)); // Pause duration
+      // Schedule background task to resume after pause duration
+      final pauseDuration = Duration(seconds: _appConfig.secondsToPause);
+      final taskId = 'pause_resume_${DateTime.now().millisecondsSinceEpoch}';
+      _scheduledPauseResumeTaskId = taskId;
+      await Workmanager().registerOneOffTask(
+        taskId,
+        'resume_pause',
+        initialDelay: pauseDuration,
+        inputData: <String, dynamic>{}, // No input data needed
+      );
+
+      await Future.delayed(pauseDuration); // Pause duration
 
       // Clear the auto-pause flag before turning device back on
       _isInAutoPause = false;
@@ -369,10 +439,18 @@ class _PolishScreenState extends State<PolishScreen> {
       });
       _showSnackBar('Resuming polishing', AppTheme.successColor);
 
+      // Clear pause resume task ID since it's completed
+      _scheduledPauseResumeTaskId = null;
+
       _schedulePause(); // Schedule next pause
     } catch (e) {
       // Clear the flag even if there's an error
       _isInAutoPause = false;
+      // Cancel background task if it was scheduled
+      if (_scheduledPauseResumeTaskId != null) {
+        await Workmanager().cancelByUniqueName(_scheduledPauseResumeTaskId!);
+        _scheduledPauseResumeTaskId = null;
+      }
       _showSnackBar('Failed to pause: $e', AppTheme.errorColor);
     }
   }
@@ -391,6 +469,24 @@ class _PolishScreenState extends State<PolishScreen> {
     _statusMonitorTimer = null;
     _idleMonitorTimer = null;
     _isInAutoPause = false; // Clear auto-pause flag when stopping timers
+    
+    // Cancel background tasks
+    _cancelBackgroundTasks();
+  }
+  
+  Future<void> _cancelBackgroundTasks() async {
+    if (_scheduledTimerTaskId != null) {
+      await Workmanager().cancelByUniqueName(_scheduledTimerTaskId!);
+      _scheduledTimerTaskId = null;
+    }
+    if (_scheduledPauseResumeTaskId != null) {
+      await Workmanager().cancelByUniqueName(_scheduledPauseResumeTaskId!);
+      _scheduledPauseResumeTaskId = null;
+    }
+    if (_scheduledPauseStartTaskId != null) {
+      await Workmanager().cancelByUniqueName(_scheduledPauseStartTaskId!);
+      _scheduledPauseStartTaskId = null;
+    }
   }
 
   Future<void> _loadSavedTimerDuration() async {
@@ -455,6 +551,11 @@ class _PolishScreenState extends State<PolishScreen> {
       setState(() {
         _polishState = _polishState.copyWith(nextPauseTime: null);
       });
+      // Cancel background pause start task
+      if (_scheduledPauseStartTaskId != null) {
+        Workmanager().cancelByUniqueName(_scheduledPauseStartTaskId!);
+        _scheduledPauseStartTaskId = null;
+      }
     } else if (enabled && _polishState.isRunning) {
       // Reschedule pause if enabling
       _schedulePause();
