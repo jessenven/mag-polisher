@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:flutter_ringtone_player/flutter_ringtone_player.dart';
+import 'package:flutter_foreground_task/flutter_foreground_task.dart';
 import '../../../core/constants/app_constants.dart';
 import '../../../core/theme/app_theme.dart';
 
@@ -10,6 +11,7 @@ import '../models/polish_state.dart';
 import '../models/app_config.dart';
 import '../services/shelly_rpc_controller.dart';
 import '../services/config_service.dart';
+import '../services/polish_task_handler.dart';
 
 import 'home_screen.dart';
 import 'config_screen.dart';
@@ -32,16 +34,9 @@ class _PolishScreenState extends State<PolishScreen> {
   late ShellyRpcController _controller;
   final ConfigService _configService = ConfigService();
   AppConfig _appConfig = const AppConfig();
-  Timer? _mainTimer;
-  Timer? _pauseTimer;
-  Timer? _uiUpdateTimer;
-  Timer? _statusMonitorTimer; // For monitoring switch status while running
-  Timer? _idleMonitorTimer; // For monitoring switch status when NOT running
   
-  // Pause tracking
-  DateTime? _pausedAt;
-  Duration _totalPausedTime = Duration.zero;
-  bool _isInAutoPause = false; // Track if we're in a configurable auto-pause
+  // Foreground service state
+  bool _isServiceRunning = false;
 
   @override
   void initState() {
@@ -51,10 +46,162 @@ class _PolishScreenState extends State<PolishScreen> {
 
   Future<void> _initializeApp() async {
     await _loadConfig();
-    _loadSavedTimerDuration();
+    await _loadSavedTimerDuration();
+    await _loadPauseFeatureSetting();
     _updateController();
-    _startUiUpdateTimer();
-    _startIdleMonitoring(); // Start monitoring for manual switch activation
+    _initForegroundTask();
+    
+    // Request notification permission (Android 13+)
+    await _requestNotificationPermission();
+    
+    _checkConnection();
+    
+    // Check if service is already running (e.g., after app restart)
+    _isServiceRunning = await FlutterForegroundTask.isRunningService;
+    if (_isServiceRunning) {
+      setState(() {
+        _polishState = _polishState.copyWith(isRunning: true);
+      });
+    }
+  }
+
+  Future<void> _requestNotificationPermission() async {
+    // Request notification permission for Android 13+ (API 33+)
+    final NotificationPermission notificationPermissionStatus =
+        await FlutterForegroundTask.checkNotificationPermission();
+    if (notificationPermissionStatus != NotificationPermission.granted) {
+      await FlutterForegroundTask.requestNotificationPermission();
+    }
+  }
+
+  void _initForegroundTask() {
+    // Initialize foreground task settings
+    FlutterForegroundTask.init(
+      androidNotificationOptions: AndroidNotificationOptions(
+        channelId: 'mag_polisher_channel_v2',
+        channelName: 'Mag Polisher Service',
+        channelDescription: 'This notification appears when the polishing timer is running.',
+        channelImportance: NotificationChannelImportance.HIGH,
+        priority: NotificationPriority.HIGH,
+        showWhen: true,
+        visibility: NotificationVisibility.VISIBILITY_PUBLIC,
+      ),
+      iosNotificationOptions: const IOSNotificationOptions(
+        showNotification: true,
+        playSound: false,
+      ),
+      foregroundTaskOptions: ForegroundTaskOptions(
+        eventAction: ForegroundTaskEventAction.repeat(1000), // Update every second
+        autoRunOnBoot: false,
+        allowWakeLock: true,
+        allowWifiLock: true,
+      ),
+    );
+    
+    // Set up data receiver to handle messages from TaskHandler
+    FlutterForegroundTask.addTaskDataCallback(_onReceiveTaskData);
+  }
+
+  void _onReceiveTaskData(Object data) {
+    if (!mounted) return;
+    
+    if (data is Map) {
+      final type = data['type'] as String?;
+      
+      switch (type) {
+        case 'status_update':
+          _handleStatusUpdate(data);
+          break;
+        case 'timer_complete':
+          _handleTimerComplete(data);
+          break;
+        case 'device_manual_off':
+          _showSnackBar(data['message'] as String? ?? 'Device manually turned off', AppTheme.warningColor);
+          break;
+        case 'device_manual_on':
+          _showSnackBar(data['message'] as String? ?? 'Device manually turned on', AppTheme.successColor);
+          break;
+        case 'error':
+          _showSnackBar(data['message'] as String? ?? 'Error occurred', AppTheme.errorColor);
+          break;
+      }
+    }
+  }
+
+  void _handleStatusUpdate(Map data) {
+    setState(() {
+      if (data.containsKey('isRunning')) {
+        _polishState = _polishState.copyWith(isRunning: data['isRunning'] as bool);
+      }
+      
+      if (data.containsKey('isTimerPaused')) {
+        _polishState = _polishState.copyWith(isTimerPaused: data['isTimerPaused'] as bool);
+      }
+      
+      if (data.containsKey('isPaused')) {
+        _polishState = _polishState.copyWith(isPaused: data['isPaused'] as bool);
+      }
+      
+      if (data.containsKey('isDeviceOn')) {
+        final isOn = data['isDeviceOn'] as bool?;
+        if (isOn != null) {
+          _polishState = _polishState.copyWith(isDeviceOn: isOn);
+        }
+      }
+      
+      if (data.containsKey('remainingSeconds')) {
+        final seconds = data['remainingSeconds'] as int;
+        _polishState = _polishState.copyWith(
+          remainingTime: Duration(seconds: seconds),
+        );
+      }
+      
+      if (data.containsKey('nextPauseTime')) {
+        final nextPauseStr = data['nextPauseTime'] as String?;
+        if (nextPauseStr != null) {
+          _polishState = _polishState.copyWith(
+            nextPauseTime: DateTime.parse(nextPauseStr),
+          );
+        }
+      }
+      
+      if (data.containsKey('stopped') && data['stopped'] == true) {
+        // Timer was stopped
+        _polishState = _polishState.copyWith(
+          isRunning: false,
+          isTimerPaused: false,
+          isPaused: false,
+          startTime: null,
+          remainingTime: Duration(minutes: _polishState.timerMinutes),
+          nextPauseTime: null,
+        );
+        _isServiceRunning = false;
+      }
+      
+      if (data.containsKey('autoPause') && data['autoPause'] == true) {
+        _showSnackBar('Pausing for ${_appConfig.secondsToPause} seconds...', AppTheme.warningColor);
+      }
+      
+      if (data.containsKey('autoPauseResume') && data['autoPauseResume'] == true) {
+        _showSnackBar('Resuming polishing', AppTheme.successColor);
+      }
+    });
+  }
+
+  void _handleTimerComplete(Map data) {
+    setState(() {
+      _polishState = _polishState.copyWith(
+        isRunning: false,
+        isTimerPaused: false,
+        isPaused: false,
+        startTime: null,
+        remainingTime: Duration(minutes: _polishState.timerMinutes),
+        nextPauseTime: null,
+      );
+      _isServiceRunning = false;
+    });
+    
+    _showCompletionNotification();
   }
 
   Future<void> _loadConfig() async {
@@ -70,7 +217,7 @@ class _PolishScreenState extends State<PolishScreen> {
   @override
   void dispose() {
     _timerController.dispose();
-    _stopAllTimers();
+    FlutterForegroundTask.removeTaskDataCallback(_onReceiveTaskData);
     super.dispose();
   }
 
@@ -82,31 +229,6 @@ class _PolishScreenState extends State<PolishScreen> {
     _checkConnection();
   }
 
-  void _startUiUpdateTimer() {
-    _uiUpdateTimer = Timer.periodic(const Duration(seconds: 1), (timer) {
-      if (_polishState.isRunning && _polishState.startTime != null) {
-        _updateRemainingTime();
-      }
-    });
-  }
-
-  void _updateRemainingTime() {
-    if (_polishState.startTime == null || _polishState.isTimerPaused) return;
-    
-    final now = DateTime.now();
-    final elapsed = now.difference(_polishState.startTime!) - _totalPausedTime;
-    final totalDuration = Duration(minutes: _polishState.timerMinutes);
-    final remaining = totalDuration - elapsed;
-    
-    if (remaining.isNegative || remaining.inSeconds <= 0) {
-      _stopPolishing(isComplete: true);
-      return;
-    }
-    
-    setState(() {
-      _polishState = _polishState.copyWith(remainingTime: remaining);
-    });
-  }
 
   Future<void> _checkConnection() async {
     try {
@@ -121,11 +243,6 @@ class _PolishScreenState extends State<PolishScreen> {
           connectionStatus: isConnected ? 'Connected ✅' : 'Not reachable ❌',
         );
       });
-      
-      if (isConnected) {
-        // Check if switch is already ON when we connect
-        await _checkInitialSwitchState();
-      }
     } catch (e) {
       setState(() {
         _polishState = _polishState.copyWith(
@@ -133,27 +250,6 @@ class _PolishScreenState extends State<PolishScreen> {
           connectionStatus: 'Error: $e ❌',
         );
       });
-    }
-  }
-
-  Future<void> _checkInitialSwitchState() async {
-    // Only check if we're not already running
-    if (_polishState.isRunning || _polishState.isTimerPaused) {
-      return;
-    }
-
-    try {
-      final status = await _controller.getSwitchStatus(0);
-      final isOn = status['output'] as bool? ?? false;
-      
-      if (isOn) {
-        // Switch is already ON - start the timer automatically
-        _showSnackBar('Device is ON - starting timer automatically', AppTheme.successColor);
-        await _toggleStartPause();
-      }
-    } catch (e) {
-      // If we can't get status, just continue - idle monitoring will handle it
-      print('Initial switch state check error: $e');
     }
   }
 
@@ -171,227 +267,91 @@ class _PolishScreenState extends State<PolishScreen> {
       _resumePolishing();
     } else {
       // Not running - start new timer
-      _startNewTimer();
+      await _startForegroundService();
     }
   }
 
-  Future<void> _pausePolishing() async {
-    if (!_polishState.isRunning || _polishState.isTimerPaused) return;
-
-    _pausedAt = DateTime.now();
-    _stopAllTimers();
-
-    try {
-      await _controller.setSwitch(0, false);
-      setState(() {
-        _polishState = _polishState.copyWith(
-          isTimerPaused: true,
-          isDeviceOn: false,
-        );
-      });
-      _showSnackBar('Timer paused', AppTheme.warningColor);
-    } catch (e) {
-      _showSnackBar('Failed to pause device: $e', AppTheme.errorColor);
-    }
-  }
-
-  Future<void> _resumePolishing() async {
-    if (_pausedAt != null) {
-      _totalPausedTime += DateTime.now().difference(_pausedAt!);
-      _pausedAt = null;
-    }
-
-    try {
-      await _controller.setSwitch(0, true);
-      setState(() {
-        _polishState = _polishState.copyWith(
-          isTimerPaused: false,
-          isDeviceOn: true,
-        );
-      });
-
-      // Restart UI update timer if not already running
-      if (_uiUpdateTimer?.isActive != true) {
-        _startUiUpdateTimer();
-      }
-
-      // Recalculate and restart main timer if needed
-      if (_polishState.remainingTime != null && _polishState.remainingTime!.inSeconds > 0) {
-        _mainTimer = Timer(_polishState.remainingTime!, () => _stopPolishing(isComplete: true));
-      }
-
-      // Stop idle monitoring and restart active monitoring
-      _idleMonitorTimer?.cancel();
-      _idleMonitorTimer = null;
-      _startStatusMonitoring();
-
-      // Restart pause timer if enabled
-      if (_polishState.pauseFeatureEnabled) {
-        _schedulePause();
-      }
-
-      _showSnackBar('Timer resumed', AppTheme.successColor);
-    } catch (e) {
-      _showSnackBar('Failed to resume device: $e', AppTheme.errorColor);
-    }
-  }
-
-  Future<void> _stopPolishing({bool isComplete = false}) async {
-    _stopAllTimers();
-    _totalPausedTime = Duration.zero;
-    _pausedAt = null;
+  Future<void> _startForegroundService() async {
+    // Save pause feature setting before starting
+    await _savePauseFeatureSetting();
     
-    // Reset timer to show full duration when stopped
-    final resetDuration = Duration(minutes: _polishState.timerMinutes);
-    
-    try {
-      await _controller.setSwitch(0, false);
-      setState(() {
-        _polishState = _polishState.copyWith(
-          isRunning: false,
-          isDeviceOn: false,
-          isTimerPaused: false,
-          startTime: null,
-          remainingTime: resetDuration,
-          isPaused: false,
-          nextPauseTime: null,
-        );
-      });
+    if (await FlutterForegroundTask.isRunningService) {
+      // Service already running, restart it
+      await FlutterForegroundTask.restartService();
+    } else {
+      // Start new service
+      await FlutterForegroundTask.startService(
+        serviceId: 256,
+        notificationTitle: 'Polishing in Progress',
+        notificationText: 'Timer running...',
+        notificationButtons: [
+          const NotificationButton(id: 'btn_stop', text: 'Stop'),
+        ],
+        callback: startPolishCallback,
+      );
       
-      if (isComplete) {
-        _showCompletionNotification();
+      // Check if service started successfully
+      _isServiceRunning = await FlutterForegroundTask.isRunningService;
+      
+      if (_isServiceRunning) {
+        // Give the service a moment to fully initialize
+        await Future.delayed(const Duration(milliseconds: 500));
+        
+        // Send start command to TaskHandler
+        final startCommand = {
+          'command': 'start',
+          'timerMinutes': _polishState.timerMinutes,
+          'pauseFeatureEnabled': _polishState.pauseFeatureEnabled,
+          'deviceIp': _appConfig.deviceIp,
+          'minutesBetweenPauses': _appConfig.minutesBetweenPauses,
+          'secondsToPause': _appConfig.secondsToPause,
+          'useSimulatedDevice': _appConfig.useSimulatedDevice,
+        };
+        print('[UI] Sending start command: $startCommand');
+        FlutterForegroundTask.sendDataToTask(startCommand);
+        
+        setState(() {
+          _polishState = _polishState.copyWith(
+            isRunning: true,
+            startTime: DateTime.now(),
+          );
+        });
+        
+        _showSnackBar('Polishing started!', AppTheme.successColor);
       } else {
-        _showSnackBar('Timer stopped and reset', AppTheme.infoColor);
+        _showSnackBar('Failed to start foreground service', AppTheme.errorColor);
       }
-      
-      // Start idle monitoring since timer is now stopped
-      _startIdleMonitoring();
-    } catch (e) {
-      _showSnackBar('Failed to stop device: $e', AppTheme.errorColor);
-      setState(() {
-        _polishState = _polishState.copyWith(
-          isRunning: false,
-          isTimerPaused: false,
-          startTime: null,
-          remainingTime: resetDuration,
-          isPaused: false,
-          nextPauseTime: null,
-        );
-      });
-      
-      if (isComplete) {
-        _showCompletionNotification();
-      }
-      
-      // Start idle monitoring even if stop failed
-      _startIdleMonitoring();
     }
   }
 
-  Future<void> _startNewTimer() async {
-    try {
-      await _controller.setSwitch(0, true);
-      
-      final now = DateTime.now();
-      final timerDuration = Duration(minutes: _polishState.timerMinutes);
-      
-      // Reset pause tracking
-      _totalPausedTime = Duration.zero;
-      _pausedAt = null;
-      
-      setState(() {
-        _polishState = _polishState.copyWith(
-          isRunning: true,
-          isDeviceOn: true,
-          isTimerPaused: false,
-          startTime: now,
-          remainingTime: timerDuration,
-          isPaused: false,
-        );
-      });
-
-      _mainTimer = Timer(timerDuration, () => _stopPolishing(isComplete: true));
-
-      // Restart UI update timer if not already running
-      if (_uiUpdateTimer?.isActive != true) {
-        _startUiUpdateTimer();
-      }
-
-      // Stop idle monitoring and start active monitoring
-      _idleMonitorTimer?.cancel();
-      _idleMonitorTimer = null;
-      _startStatusMonitoring();
-
-      if (_polishState.pauseFeatureEnabled) {
-        _schedulePause();
-      }
-
-      _showSnackBar('Polishing started!', AppTheme.successColor);
-    } catch (e) {
-      _showSnackBar('Failed to start polishing: $e', AppTheme.errorColor);
-    }
-  }
-
-  void _schedulePause() {
-    if (!_polishState.pauseFeatureEnabled || !_polishState.isRunning) return;
-    
-    final pauseInterval = Duration(minutes: _appConfig.minutesBetweenPauses);
-    final nextPauseTime = DateTime.now().add(pauseInterval);
-    
-    setState(() {
-      _polishState = _polishState.copyWith(nextPauseTime: nextPauseTime);
-    });
-
-    _pauseTimer = Timer(pauseInterval, _executePause);
-  }
-
-  Future<void> _executePause() async {
+  void _pausePolishing() {
     if (!_polishState.isRunning || _polishState.isTimerPaused) return;
 
-    try {
-      // Set flag to indicate we're in an auto-pause (don't monitor for manual shutdowns)
-      _isInAutoPause = true;
-      
-      await _controller.setSwitch(0, false);
-      setState(() {
-        _polishState = _polishState.copyWith(isPaused: true, isDeviceOn: false);
-      });
-      _showSnackBar('Pausing for ${_appConfig.secondsToPause} seconds...', AppTheme.warningColor);
-
-      await Future.delayed(Duration(seconds: _appConfig.secondsToPause)); // Pause duration
-
-      // Clear the auto-pause flag before turning device back on
-      _isInAutoPause = false;
-      
-      await _controller.setSwitch(0, true); // Turn on device
-      setState(() {
-        _polishState = _polishState.copyWith(isPaused: false, isDeviceOn: true);
-      });
-      _showSnackBar('Resuming polishing', AppTheme.successColor);
-
-      _schedulePause(); // Schedule next pause
-    } catch (e) {
-      // Clear the flag even if there's an error
-      _isInAutoPause = false;
-      _showSnackBar('Failed to pause: $e', AppTheme.errorColor);
-    }
+    FlutterForegroundTask.sendDataToTask({
+      'command': 'pause',
+    });
+    
+    _showSnackBar('Pausing timer...', AppTheme.warningColor);
   }
 
+  void _resumePolishing() {
+    if (!_polishState.isTimerPaused) return;
 
-
-  void _stopAllTimers() {
-    _mainTimer?.cancel();
-    _pauseTimer?.cancel();
-    _uiUpdateTimer?.cancel();
-    _statusMonitorTimer?.cancel();
-    _idleMonitorTimer?.cancel();
-    _mainTimer = null;
-    _pauseTimer = null;
-    _uiUpdateTimer = null;
-    _statusMonitorTimer = null;
-    _idleMonitorTimer = null;
-    _isInAutoPause = false; // Clear auto-pause flag when stopping timers
+    FlutterForegroundTask.sendDataToTask({
+      'command': 'resume',
+    });
+    
+    _showSnackBar('Resuming timer...', AppTheme.successColor);
   }
+
+  Future<void> _stopPolishing() async {
+    FlutterForegroundTask.sendDataToTask({
+      'command': 'stop',
+    });
+    
+    _showSnackBar('Stopping timer...', AppTheme.infoColor);
+  }
+
 
   Future<void> _loadSavedTimerDuration() async {
     final prefs = await SharedPreferences.getInstance();
@@ -404,6 +364,20 @@ class _PolishScreenState extends State<PolishScreen> {
         remainingTime: Duration(minutes: savedDuration),
       );
     });
+  }
+
+  Future<void> _loadPauseFeatureSetting() async {
+    final prefs = await SharedPreferences.getInstance();
+    final pauseEnabled = prefs.getBool('pause_feature_enabled') ?? false;
+    
+    setState(() {
+      _polishState = _polishState.copyWith(pauseFeatureEnabled: pauseEnabled);
+    });
+  }
+
+  Future<void> _savePauseFeatureSetting() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool('pause_feature_enabled', _polishState.pauseFeatureEnabled);
   }
 
   Future<void> _saveTimerDuration(int minutes) async {
@@ -448,81 +422,18 @@ class _PolishScreenState extends State<PolishScreen> {
       _polishState = _polishState.copyWith(pauseFeatureEnabled: enabled);
     });
     
-    if (!enabled && _polishState.isRunning) {
-      // Cancel current pause timer if disabling
-      _pauseTimer?.cancel();
-      _pauseTimer = null;
-      setState(() {
-        _polishState = _polishState.copyWith(nextPauseTime: null);
+    // Save the setting
+    _savePauseFeatureSetting();
+    
+    // If service is running, update it
+    if (_isServiceRunning) {
+      FlutterForegroundTask.sendDataToTask({
+        'command': 'updateConfig',
+        'pauseFeatureEnabled': enabled,
       });
-    } else if (enabled && _polishState.isRunning) {
-      // Reschedule pause if enabling
-      _schedulePause();
     }
   }
 
-  void _startStatusMonitoring() {
-    _statusMonitorTimer = Timer.periodic(const Duration(seconds: 5), (timer) async {
-      if (!_polishState.isRunning || _polishState.isTimerPaused) {
-        timer.cancel();
-        _statusMonitorTimer = null;
-        return;
-      }
-
-      // Skip monitoring during auto-pause (device is intentionally off)
-      if (_isInAutoPause) {
-        return;
-      }
-
-      try {
-        final status = await _controller.getSwitchStatus(0);
-        final isOn = status['output'] as bool? ?? false;
-        
-        if (!isOn) {
-          // Switch was manually turned off - stop the timer
-          timer.cancel();
-          _statusMonitorTimer = null;
-          _showSnackBar('Device was manually turned off - stopping timer', AppTheme.warningColor);
-          await _stopPolishing();
-        }
-      } catch (e) {
-        // If we can't get status, continue monitoring (might be temporary network issue)
-        print('Status monitoring error: $e');
-      }
-    });
-  }
-
-  void _startIdleMonitoring() {
-    // Don't start idle monitoring if we're already running or have a timer active
-    if (_polishState.isRunning || _polishState.isTimerPaused || _idleMonitorTimer?.isActive == true) {
-      return;
-    }
-
-    _idleMonitorTimer = Timer.periodic(const Duration(seconds: 10), (timer) async {
-      // Stop monitoring if timer becomes active
-      if (_polishState.isRunning || _polishState.isTimerPaused) {
-        timer.cancel();
-        _idleMonitorTimer = null;
-        return;
-      }
-
-      try {
-        final status = await _controller.getSwitchStatus(0);
-        final isOn = status['output'] as bool? ?? false;
-        
-        if (isOn && _polishState.isConnected) {
-          // Switch was manually turned on - start the timer
-          timer.cancel();
-          _idleMonitorTimer = null;
-          _showSnackBar('Device was manually turned on - starting timer', AppTheme.successColor);
-          await _toggleStartPause(); // This will start the timer
-        }
-      } catch (e) {
-        // If we can't get status, continue monitoring (might be temporary network issue)
-        print('Idle monitoring error: $e');
-      }
-    });
-  }
 
   void _showCompletionNotification() async {
     // Play system notification sound

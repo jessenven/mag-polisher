@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter_foreground_task/flutter_foreground_task.dart';
 import 'core/theme/app_theme.dart';
 import 'core/constants/app_constants.dart';
 import 'features/shelly_device/screens/splash_screen.dart';
@@ -6,6 +7,9 @@ import 'features/shelly_device/services/config_service.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  
+  // Initialize port for communication between TaskHandler and UI
+  FlutterForegroundTask.initCommunicationPort();
   
   // Initialize configuration service
   final configService = ConfigService();
@@ -22,7 +26,9 @@ class MyApp extends StatelessWidget {
     return MaterialApp(
       title: AppConstants.appTitle,
       theme: AppTheme.lightTheme,
-      home: const SplashScreen(),
+      home: WithForegroundTask(
+        child: const SplashScreen(),
+      ),
       debugShowCheckedModeBanner: false,
     );
   }

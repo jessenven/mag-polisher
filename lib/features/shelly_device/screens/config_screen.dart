@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter_foreground_task/flutter_foreground_task.dart';
 import '../../../core/constants/app_constants.dart';
 import '../../../core/theme/app_theme.dart';
 import '../models/app_config.dart';
@@ -25,6 +26,7 @@ class _ConfigScreenState extends State<ConfigScreen> {
   bool _isLoading = true;
   bool _isSaving = false;
   bool _hasUnsavedChanges = false;
+  bool _useSimulatedDevice = true;
 
   @override
   void initState() {
@@ -60,6 +62,7 @@ class _ConfigScreenState extends State<ConfigScreen> {
         _deviceIpController.text = config.deviceIp;
         _minutesBetweenPausesController.text = config.minutesBetweenPauses.toString();
         _secondsToPauseController.text = config.secondsToPause.toString();
+        _useSimulatedDevice = config.useSimulatedDevice;
         _isLoading = false;
         _hasUnsavedChanges = false;
       });
@@ -85,6 +88,7 @@ class _ConfigScreenState extends State<ConfigScreen> {
         deviceIp: _deviceIpController.text.trim(),
         minutesBetweenPauses: int.parse(_minutesBetweenPausesController.text),
         secondsToPause: int.parse(_secondsToPauseController.text),
+        useSimulatedDevice: _useSimulatedDevice,
       );
 
       await _configService.saveConfig(config);
@@ -100,6 +104,33 @@ class _ConfigScreenState extends State<ConfigScreen> {
         _isSaving = false;
       });
       _showSnackBar('Failed to save configuration: $e', AppTheme.errorColor);
+    }
+  }
+
+  Future<void> _saveSimulationSettingOnly() async {
+    try {
+      // Get current config
+      final currentConfig = await _configService.loadConfig();
+      
+      // Update only the simulation setting
+      final newConfig = currentConfig.copyWith(useSimulatedDevice: _useSimulatedDevice);
+      await _configService.saveConfig(newConfig);
+      
+      // Notify running foreground service if it exists
+      final isServiceRunning = await FlutterForegroundTask.isRunningService;
+      if (isServiceRunning) {
+        FlutterForegroundTask.sendDataToTask({
+          'command': 'updateConfig',
+          'useSimulatedDevice': _useSimulatedDevice,
+        });
+      }
+      
+      _showSnackBar(
+        _useSimulatedDevice ? 'Switched to simulated device' : 'Switched to real device',
+        _useSimulatedDevice ? Colors.orange : Colors.green,
+      );
+    } catch (e) {
+      _showSnackBar('Failed to update setting: $e', AppTheme.errorColor);
     }
   }
 
@@ -221,6 +252,29 @@ class _ConfigScreenState extends State<ConfigScreen> {
                 }
                 return null;
               },
+            ),
+            const SizedBox(height: AppConstants.largeSpacing),
+            SwitchListTile(
+              title: const Text('Use Simulated Device'),
+              subtitle: Text(
+                _useSimulatedDevice 
+                  ? '🔴 Device control simulated (for testing)'
+                  : '🟢 Real device control enabled',
+              ),
+              value: _useSimulatedDevice,
+              onChanged: (value) async {
+                setState(() {
+                  _useSimulatedDevice = value;
+                  _hasUnsavedChanges = true;
+                });
+                
+                // Save and notify running service immediately
+                await _saveSimulationSettingOnly();
+              },
+              secondary: Icon(
+                _useSimulatedDevice ? Icons.bug_report : Icons.power,
+                color: _useSimulatedDevice ? Colors.orange : Colors.green,
+              ),
             ),
           ],
         ),
