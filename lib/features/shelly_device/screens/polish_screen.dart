@@ -13,7 +13,6 @@ import '../services/shelly_rpc_controller.dart';
 import '../services/config_service.dart';
 import '../services/polish_task_handler.dart';
 
-import 'home_screen.dart';
 import 'config_screen.dart';
 
 class PolishScreen extends StatefulWidget {
@@ -919,17 +918,6 @@ class _PolishScreenState extends State<PolishScreen> {
               _updateController();
             },
             tooltip: 'Settings',
-          ),
-          IconButton(
-            icon: const Icon(Icons.info_outline),
-            onPressed: () {
-              Navigator.of(context).push(
-                MaterialPageRoute(
-                  builder: (context) => const HomeScreen(),
-                ),
-              );
-            },
-            tooltip: 'Advanced Info',
           ),
         ],
       ),
